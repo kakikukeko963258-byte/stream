@@ -1,0 +1,218 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Screen Share: 配信 / 視聴 サンプル</title>
+  <style>
+    body { font-family: system-ui, sans-serif; padding: 20px; }
+    button { margin-right: 8px; }
+    video { width: 80%; max-width: 800px; border: 1px solid #ccc; margin-top: 12px; }
+    #status { margin-top: 8px; color: #333; }
+  </style>
+</head>
+<body>
+  <h1>配信 / 視聴 サンプル</h1>
+
+  <div>
+    <button id="btn-stream">配信する</button>
+    <button id="btn-view">視聴する</button>
+    <input id="room-input" placeholder="ルーム名 (例: room1)" value="room1" />
+  </div>
+
+  <div id="status">状態: 未接続</div>
+
+  <div id="local-container"></div>
+  <video id="remote-video" autoplay playsinline controls></video>
+
+<script>
+(async () => {
+  const btnStream = document.getElementById('btn-stream');
+  const btnView = document.getElementById('btn-view');
+  const roomInput = document.getElementById('room-input');
+  const status = document.getElementById('status');
+  const localContainer = document.getElementById('local-container');
+  const remoteVideo = document.getElementById('remote-video');
+
+  // STUN サーバー（本番は TURN も必要）
+  const RTC_CONFIG = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+
+  // WebSocket シグナリングサーバ URL（server.js と合わせる）
+  const SIGNALING_URL = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+
+  let ws;
+  let clientId;
+  let role = null; // 'streamer' or 'viewer'
+  let room = null;
+
+  // 配信側: 管理する viewer ごとの PeerConnection マップ
+  const viewers = new Map();
+
+  function log(s) { console.log(s); status.textContent = '状態: ' + s; }
+
+  function connectWS() {
+    ws = new WebSocket(SIGNALING_URL);
+    ws.onopen = () => log('シグナリング接続確立');
+    ws.onmessage = ev => handleSignal(JSON.parse(ev.data));
+    ws.onclose = () => log('シグナリング切断');
+    ws.onerror = e => console.error('WS error', e);
+  }
+
+  function sendSignal(obj) {
+    obj.clientId = clientId;
+    obj.room = room;
+    ws.send(JSON.stringify(obj));
+  }
+
+  ws = null;
+
+  // サーバからのメッセージ処理
+  async function handleSignal(msg) {
+    if (msg.type === 'welcome') {
+      // サーバが割り当てたクライアントID
+      clientId = msg.clientId;
+      log(`接続済み (id=${clientId})`);
+      return;
+    }
+
+    if (msg.type === 'viewer-joined' && role === 'streamer') {
+      // 新規視聴者が来た。配信側はその視聴者向けに PeerConnection を作り offer を送る
+      const viewerId = msg.viewerId;
+      createOfferForViewer(viewerId);
+      return;
+    }
+
+    if (msg.type === 'offer' && role === 'viewer') {
+      // 配信者からの offer を受け取る（viewer）
+      const pc = new RTCPeerConnection(RTC_CONFIG);
+      pc.ontrack = e => { remoteVideo.srcObject = e.streams[0]; };
+      pc.onicecandidate = e => {
+        if (e.candidate) sendSignal({ type: 'candidate', target: msg.from, candidate: e.candidate });
+      };
+      await pc.setRemoteDescription(new RTCSessionDescription(msg.offer));
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      sendSignal({ type: 'answer', target: msg.from, answer: pc.localDescription });
+      log('配信を受信中（viewer）');
+      return;
+    }
+
+    if (msg.type === 'answer' && role === 'streamer') {
+      // 配信者が viewer ごとの pc に対する answer を受け取る
+      const from = msg.from;
+      const pc = viewers.get(from);
+      if (pc) {
+        await pc.setRemoteDescription(new RTCSessionDescription(msg.answer));
+        log(`viewer (${from}) と接続済み`);
+      }
+      return;
+    }
+
+    if (msg.type === 'candidate') {
+      // ICE candidate を相手に追加
+      const from = msg.from;
+      if (role === 'viewer') {
+        // viewer 側は単一 pc（この実装では viewer の pc は一時的に only one and stored in variable）
+        // We kept viewer pc per incoming offer created above; remote info stored by closure.
+        // For simplicity, messages include 'from' and the candidate is forwarded to the correct pc.
+        // In this simple demo we store lastPC for viewer:
+        if (window._viewerPc) {
+          await window._viewerPc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(console.warn);
+        }
+      } else if (role === 'streamer') {
+        const pc = viewers.get(from);
+        if (pc) await pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(console.warn);
+      }
+      return;
+    }
+
+    if (msg.type === 'error') {
+      console.warn('signal error', msg.message);
+      return;
+    }
+  }
+
+  // 配信側: 新規 viewer 向けに Offer 作成
+  async function createOfferForViewer(viewerId) {
+    const pc = new RTCPeerConnection(RTC_CONFIG);
+    viewers.set(viewerId, pc);
+
+    // 画面トラックを全 viewer の pc に追加する
+    if (window._localStream) {
+      for (const track of window._localStream.getTracks()) pc.addTrack(track, window._localStream);
+    }
+
+    pc.onicecandidate = e => {
+      if (e.candidate) sendSignal({ type: 'candidate', target: viewerId, candidate: e.candidate });
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        viewers.delete(viewerId);
+      }
+    };
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    sendSignal({ type: 'offer', target: viewerId, offer: pc.localDescription });
+    log('viewer に対して Offer 送信');
+  }
+
+  // ボタンイベント: 配信する
+  btnStream.onclick = async () => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) connectWS();
+    role = 'streamer';
+    room = roomInput.value || 'room1';
+    // register を送ってサーバに自分が streamer であることを伝える
+    ws.onopen = () => {
+      sendSignal({ type: 'register', role: 'streamer' });
+      sendSignal({ type: 'join', room });
+    };
+    if (ws.readyState === WebSocket.OPEN) {
+      sendSignal({ type: 'register', role: 'streamer' });
+      sendSignal({ type: 'join', room });
+    }
+
+    try {
+      // 画面共有取得
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      window._localStream = stream;
+      // プレビュー表示
+      const vid = document.createElement('video');
+      vid.autoplay = true; vid.muted = true; vid.playsInline = true;
+      vid.srcObject = stream;
+      vid.style.width = '480px';
+      localContainer.innerHTML = ''; localContainer.appendChild(vid);
+
+      log('画面を共有中。視聴者の参加を待機します...');
+      // 既に来ている視聴者がいれば server から viewer-joined メッセージが来て offer 作成される
+    } catch (err) {
+      console.error(err);
+      log('画面共有がキャンセルされました');
+    }
+  };
+
+  // ボタンイベント: 視聴する
+  btnView.onclick = async () => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) connectWS();
+    role = 'viewer';
+    room = roomInput.value || 'room1';
+    ws.onopen = () => {
+      sendSignal({ type: 'register', role: 'viewer' });
+      sendSignal({ type: 'join', room });
+    };
+    if (ws.readyState === WebSocket.OPEN) {
+      sendSignal({ type: 'register', role: 'viewer' });
+      sendSignal({ type: 'join', room });
+    }
+    log('視聴者としてルームに参加しました。配信者の offer を待っています...');
+  };
+
+  // keep-alive / reconnect 最低限（簡易）
+  window.addEventListener('beforeunload', () => {
+    if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+  });
+
+})();
+</script>
+</body>
+</html>
